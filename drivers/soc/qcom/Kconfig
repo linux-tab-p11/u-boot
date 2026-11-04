@@ -25,6 +25,13 @@ config QCOM_RPMH
 	  Say y here to support the Qualcomm RPMh (resource peripheral manager)
 	  if you need to control regulators on Qualcomm platforms, say y here.
 
+config QCOM_SMD_RPM
+	bool "Qualcomm RPM requests over GLINK"
+	help
+	  Say y here to send requests to the RPM of Qualcomm SoCs that talk
+	  GLINK through the RPM message RAM (for example SM6115 and QCM2290),
+	  as needed by the RPM regulators. The receive FIFO is polled.
+
 config QCOM_SMEM
 	bool "Qualcomm SMEM support"
 	help
