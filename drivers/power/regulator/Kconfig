@@ -274,6 +274,14 @@ config DM_REGULATOR_QCOM_RPMH
 	  implements get/set api for a limited set of regulators used
 	  by u-boot.
 
+config DM_REGULATOR_QCOM_SMD
+	bool "Enable driver model for Qualcomm RPM regulators"
+	depends on DM_REGULATOR && QCOM_SMD_RPM
+	help
+	  Enable support for the regulators of Qualcomm PMICs controlled
+	  through the RPM (qcom,rpm-*-regulators), such as the ones of the
+	  PM6125.
+
 config DM_REGULATOR_QCOM_USB_VBUS
 	bool "Enable driver model for Qualcomm USB vbus regulator"
 	depends on DM_REGULATOR && DM_PMIC
