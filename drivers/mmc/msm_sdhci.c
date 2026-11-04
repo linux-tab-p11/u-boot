@@ -210,6 +210,19 @@ static int msm_sdc_probe(struct udevice *dev)
 	/* Get the vqmmc regulator and enable it if available */
 	device_get_supply_regulator(dev, "vqmmc-supply", &prv->vqmmc);
 	if (prv->vqmmc) {
+		/*
+		 * Cards start with 3.3 V signals, as close as the board allows
+		 * (2.7 to 3.6 V, like Linux): the supply may have been left at
+		 * 1.8 V or at its lowest voltage.
+		 */
+		struct dm_regulator_uclass_plat *uc_pdata = dev_get_uclass_plat(prv->vqmmc);
+		int uV = 3300000;
+
+		if (uc_pdata->max_uV != -ENODATA && uc_pdata->max_uV < uV)
+			uV = uc_pdata->max_uV;
+		if (uV >= 2700000)
+			regulator_set_value(prv->vqmmc, uV);
+
 		ret = regulator_set_enable_if_allowed(prv->vqmmc, true);
 		if (ret) {
 			printf("Failed to enable the VQMMC regulator\n");
