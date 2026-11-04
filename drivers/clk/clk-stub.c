@@ -14,7 +14,9 @@
 static const struct udevice_id nop_parent_ids[] = {
 	{ .compatible = "qcom,rpm-proc" },
 	{ .compatible = "qcom,glink-rpm" },
+#if !CONFIG_IS_ENABLED(QCOM_SMD_RPM)
 	{ .compatible = "qcom,glink-smd-rpm" },
+#endif
 	{ }
 };
 
