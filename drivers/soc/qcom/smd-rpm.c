@@ -54,6 +54,10 @@
 #define GLINK_NAME_SIZE		32
 #define RPM_CHANNEL_NAME	"rpm_requests"
 #define RPM_LCID		1
+/* Subsystem restart notifications: the RPM resets the edge for a new OS */
+#define SSR_CHANNEL_NAME	"glink_ssr"
+#define SSR_LCID		2
+#define GLINK_SSR_DO_CLEANUP	0
 
 #define RPM_SERVICE_TYPE_REQUEST	0x00716572	/* "req\0" */
 #define RPM_MSG_TYPE_ERR		0x00727265	/* "err\0" */
@@ -114,6 +118,12 @@ struct qcom_smd_rpm_priv {
 	bool remote_open;	/* OPEN received from the RPM */
 	bool local_closed;
 	u16 rcid;
+
+	/* glink_ssr channel, used to hand the edge over to the OS */
+	bool ssr_remote_open;
+	bool ssr_local_open;
+	u16 ssr_rcid;
+	u32 data_rcid;
 
 	/* Last packet received on the channel */
 	u8 rx_buf[RPM_MAX_PACKET];
@@ -270,6 +280,10 @@ static int glink_rx_process(struct udevice *dev)
 				priv->rcid = param1;
 				priv->remote_open = true;
 				glink_send_cmd(priv, GLINK_CMD_OPEN_ACK, param1, 0);
+			} else if (!strcmp(name, SSR_CHANNEL_NAME)) {
+				priv->ssr_rcid = param1;
+				priv->ssr_remote_open = true;
+				glink_send_cmd(priv, GLINK_CMD_OPEN_ACK, param1, 0);
 			}
 			break;
 		}
@@ -278,6 +292,8 @@ static int glink_rx_process(struct udevice *dev)
 			pipe_rx_advance(p, sizeof(msg));
 			if (param1 == RPM_LCID)
 				priv->local_open = true;
+			else if (param1 == SSR_LCID)
+				priv->ssr_local_open = true;
 			break;
 		case GLINK_CMD_CLOSE:
 			dev_dbg(dev, "remote close %u\n", param1);
@@ -305,8 +321,10 @@ static int glink_rx_process(struct udevice *dev)
 			if (avail < sizeof(hdr) + chunk)
 				return 0;
 
-			if (cmd == GLINK_CMD_TX_DATA)
+			if (cmd == GLINK_CMD_TX_DATA) {
 				priv->rx_len = 0;
+				priv->data_rcid = param1;
+			}
 			if (priv->rx_len + chunk <= sizeof(priv->rx_buf)) {
 				pipe_rx_peek(p, priv->rx_buf + priv->rx_len, sizeof(hdr), chunk);
 				priv->rx_len += chunk;
@@ -315,7 +333,9 @@ static int glink_rx_process(struct udevice *dev)
 				priv->rx_len = sizeof(priv->rx_buf) + 1;
 			}
 			pipe_rx_advance(p, ALIGN(sizeof(hdr) + chunk, 8));
-			if (!left && priv->rx_len <= sizeof(priv->rx_buf))
+			/* Only the answers on rpm_requests matter */
+			if (!left && priv->rx_len <= sizeof(priv->rx_buf) &&
+			    !(priv->ssr_remote_open && priv->data_rcid == priv->ssr_rcid))
 				priv->rx_ready = true;
 			break;
 		}
@@ -545,29 +565,97 @@ static int qcom_smd_rpm_probe(struct udevice *dev)
 	return 0;
 }
 
-/* Leave the channel closed for the operating system */
-static int qcom_smd_rpm_remove(struct udevice *dev)
+/*
+ * Hand the edge over to the operating system, as the bootloader before us
+ * does: close rpm_requests, then tell the RPM through glink_ssr that the
+ * application processor ("apss") restarts. The RPM then resets its side of
+ * the FIFOs, and the OS starts them again from zero: Linux zeroes its own
+ * indices at probe, and an RPM still reading from where we stopped would
+ * take stale data for messages and crash.
+ */
+static int qcom_smd_rpm_handoff(struct udevice *dev)
 {
 	struct qcom_smd_rpm_priv *priv = dev_get_priv(dev);
-	bool remote_closed = false;
+	struct {
+		struct glink_data_hdr hdr;
+		__le32 version;
+		__le32 command;
+		__le32 seq_num;
+		__le32 name_len;
+		char name[32];
+	} __packed msg = { 0 };
+	struct {
+		struct glink_msg msg;
+		char name[GLINK_NAME_SIZE];
+	} req = { 0 };
+	u32 name_len = strlen(SSR_CHANNEL_NAME) + 1;
 	ulong start;
+	int ret;
 
-	if (!priv->local_open)
+	/* Nothing sent since the previous bootloader handed the edge over */
+	if (!priv->version_acked)
 		return 0;
 
-	if (glink_send_cmd(priv, GLINK_CMD_CLOSE, RPM_LCID, 0))
-		return 0;
-	glink_wait(dev, &priv->local_closed);
-
-	/* The RPM closes its side too */
-	start = get_timer(0);
-	while (priv->remote_open && get_timer(start) < 100) {
-		glink_rx_process(dev);
-		udelay(10);
+	if (priv->local_open) {
+		if (!glink_send_cmd(priv, GLINK_CMD_CLOSE, RPM_LCID, 0))
+			glink_wait(dev, &priv->local_closed);
+		priv->local_open = false;
 	}
-	remote_closed = !priv->remote_open;
-	dev_dbg(dev, "closed: local %d remote %d\n", priv->local_closed, remote_closed);
-	priv->local_open = false;
+
+	if (!priv->ssr_local_open) {
+		req.msg.cmd = cpu_to_le16(GLINK_CMD_OPEN);
+		req.msg.param1 = cpu_to_le16(SSR_LCID);
+		req.msg.param2 = cpu_to_le32(name_len);
+		strlcpy(req.name, SSR_CHANNEL_NAME, sizeof(req.name));
+		ret = glink_tx(priv, &req, ALIGN(sizeof(req.msg) + name_len, 8), NULL, 0);
+		if (!ret)
+			ret = glink_wait(dev, &priv->ssr_local_open);
+		if (!ret)
+			ret = glink_wait(dev, &priv->ssr_remote_open);
+		if (ret) {
+			dev_err(dev, "cannot open %s: %d\n", SSR_CHANNEL_NAME, ret);
+			return ret;
+		}
+	}
+
+	msg.hdr.msg.cmd = cpu_to_le16(GLINK_CMD_TX_DATA);
+	msg.hdr.msg.param1 = cpu_to_le16(SSR_LCID);
+	msg.hdr.chunk_size = cpu_to_le32(sizeof(msg) - sizeof(msg.hdr));
+	msg.command = cpu_to_le32(GLINK_SSR_DO_CLEANUP);
+	msg.seq_num = cpu_to_le32(1);
+	msg.name_len = cpu_to_le32(strlen("apss"));
+	strlcpy(msg.name, "apss", sizeof(msg.name));
+	ret = glink_tx(priv, &msg, sizeof(msg), NULL, 0);
+	if (ret)
+		return ret;
+
+	/*
+	 * The RPM resets its indices, without a cleanup_done that we could
+	 * read: wait for that, then reset ours.
+	 */
+	start = get_timer(0);
+	while ((readl(priv->tx.tail) || readl(priv->rx.head)) && get_timer(start) < RPM_TIMEOUT_MS)
+		udelay(100);
+	dev_dbg(dev, "after cleanup: tx tail %u head %u, rx tail %u head %u\n",
+		readl(priv->tx.tail), readl(priv->tx.head),
+		readl(priv->rx.tail), readl(priv->rx.head));
+	if (readl(priv->tx.tail) || readl(priv->rx.head)) {
+		dev_err(dev, "the RPM did not reset the edge\n");
+		return -ETIMEDOUT;
+	}
+	writel(0, priv->tx.head);
+	writel(0, priv->rx.tail);
+	priv->version_acked = false;
+	priv->ssr_local_open = false;
+	priv->ssr_remote_open = false;
+	priv->remote_open = false;
+
+	return 0;
+}
+
+static int qcom_smd_rpm_remove(struct udevice *dev)
+{
+	qcom_smd_rpm_handoff(dev);
 
 	return 0;
 }
@@ -587,3 +675,4 @@ U_BOOT_DRIVER(qcom_smd_rpm) = {
 	.priv_auto = sizeof(struct qcom_smd_rpm_priv),
 	.flags = DM_FLAG_DEFAULT_PD_CTRL_OFF | DM_FLAG_OS_PREPARE,
 };
+
