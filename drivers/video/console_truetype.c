@@ -147,6 +147,9 @@ struct pos_info {
  * @scale:	Scale of the font. This is calculated from the pixel height
  *		of the font. It is used by the STB library to generate images
  *		of the correct size.
+ * @cell_width:	Width in pixels of every character of a monospaced font,
+ *		rounded so that the text stays on a grid of character cells
+ *		as terminals expect; 0 for a proportional font
  */
 struct console_tt_metrics {
 	const char *font_name;
@@ -155,6 +158,7 @@ struct console_tt_metrics {
 	stbtt_fontinfo font;
 	int baseline;
 	double scale;
+	int cell_width;
 };
 
 /**
@@ -270,6 +274,26 @@ static int console_truetype_move_rows(struct udevice *dev, uint rowdst,
 	return 0;
 }
 
+/* Mix @fg over @back with an 8-bit alpha, for 8-bit colour channels */
+static u32 blend_8bit(u32 back, u32 fg, int alpha)
+{
+	u32 out = 0;
+	int shift;
+
+	if (!alpha)
+		return back;
+	if (alpha == 255)
+		return fg;
+	for (shift = 0; shift < 32; shift += 8) {
+		int b = (back >> shift) & 0xff;
+		int f = (fg >> shift) & 0xff;
+
+		out |= ((b * (255 - alpha) + f * alpha) / 255) << shift;
+	}
+
+	return out;
+}
+
 static int console_truetype_putc_xy(struct udevice *dev, uint x, uint y,
 				    int cp)
 {
@@ -297,7 +321,7 @@ static int console_truetype_putc_xy(struct udevice *dev, uint x, uint y,
 	 * a character previously, using kerning to fine-tune the position of
 	 * this character */
 	xpos = frac(VID_TO_PIXEL((double)x));
-	if (vc_priv->last_ch) {
+	if (vc_priv->last_ch && !met->cell_width) {
 		xpos += met->scale * stbtt_GetCodepointKernAdvance(font,
 							vc_priv->last_ch, cp);
 	}
@@ -311,8 +335,20 @@ static int console_truetype_putc_xy(struct udevice *dev, uint x, uint y,
 	x_shift = xpos - (double)tt_floor(xpos);
 	xpos += advance * met->scale;
 	width_frac = (int)VID_TO_POS(advance * met->scale);
+	if (met->cell_width)
+		width_frac = VID_TO_POS(met->cell_width);
 	if (x + width_frac >= vc_priv->xsize_frac)
 		return -EAGAIN;
+
+	/*
+	 * A monospaced font draws whole character cells, background included,
+	 * so that text written over older text replaces it and the background
+	 * colour shows, as on a terminal
+	 */
+	if (met->cell_width)
+		video_fill_part(vid, VID_TO_PIXEL(x), y,
+				VID_TO_PIXEL(x) + met->cell_width,
+				y + vc_priv->y_charsize, vid_priv->colour_bg);
 
 	/* Write the current cursor position into history */
 	if (priv->pos_ptr < POS_HISTORY_SIZE) {
@@ -404,12 +440,18 @@ static int console_truetype_putc_xy(struct udevice *dev, uint x, uint y,
 					int val = *bits;
 					int out;
 
+					if (vid_priv->format != VIDEO_X2R10G10B10) {
+						/* Coverage of the foreground colour */
+						*dst = blend_8bit(*dst,
+								  vid_priv->colour_fg,
+								  val);
+						dst++;
+						bits++;
+						continue;
+					}
 					if (vid_priv->colour_bg)
 						val = 255 - val;
-					if (vid_priv->format == VIDEO_X2R10G10B10)
-						out = val << 2 | val << 12 | val << 22;
-					else
-						out = val | val << 8 | val << 16;
+					out = val << 2 | val << 12 | val << 22;
 					if (vid_priv->colour_fg)
 						*dst++ |= out;
 					else
@@ -617,7 +659,7 @@ static int truetype_add_metrics(struct udevice *dev, const char *font_name,
 	struct console_tt_priv *priv = dev_get_priv(dev);
 	struct console_tt_metrics *met;
 	stbtt_fontinfo *font;
-	int ascent;
+	int ascent, adv_i, adv_w, lsb;
 
 	if (priv->num_metrics == CONFIG_CONSOLE_TRUETYPE_MAX_METRICS)
 		return log_msg_ret("num", -E2BIG);
@@ -637,6 +679,11 @@ static int truetype_add_metrics(struct udevice *dev, const char *font_name,
 	met->scale = stbtt_ScaleForPixelHeight(font, font_size);
 	stbtt_GetFontVMetrics(font, &ascent, 0, 0);
 	met->baseline = (int)(ascent * met->scale);
+
+	/* Fonts where 'i' is as wide as 'W' are taken as monospaced */
+	stbtt_GetCodepointHMetrics(font, 'i', &adv_i, &lsb);
+	stbtt_GetCodepointHMetrics(font, 'W', &adv_w, &lsb);
+	met->cell_width = adv_i == adv_w ? (int)(adv_w * met->scale + 0.5) : 0;
 
 	return priv->num_metrics++;
 }
@@ -679,6 +726,13 @@ static void select_metrics(struct udevice *dev, struct console_tt_metrics *met)
 	vc_priv->cols = vid_priv->xsize / met->font_size;
 	vc_priv->rows = vid_priv->ysize / met->font_size;
 	vc_priv->tab_width_frac = VID_TO_POS(met->font_size) * 8 / 2;
+	if (met->cell_width) {
+		/* Columns are real: programs place text by cursor moves */
+		vc_priv->x_charsize = met->cell_width;
+		vc_priv->xstart_frac = 0;
+		vc_priv->cols = vid_priv->xsize / met->cell_width;
+		vc_priv->tab_width_frac = VID_TO_POS(met->cell_width) * 8;
+	}
 }
 
 static int get_metrics(struct udevice *dev, const char *name, uint size,
