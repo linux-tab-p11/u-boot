@@ -472,6 +472,7 @@ efi_status_t efi_gop_register(void)
 	struct efi_gop_obj *gopobj;
 	u32 bpix, format, col, row;
 	u64 fb_size;
+	void *fb;
 	efi_status_t ret;
 	struct udevice *vdev;
 	struct video_priv *priv;
@@ -491,6 +492,19 @@ efi_status_t efi_gop_register(void)
 
 	plat = dev_get_uclass_plat(vdev);
 	fb_size = plat->size;
+	fb = priv->fb;
+
+	/*
+	 * When U-Boot rotates the display into the frame buffer of the device
+	 * (VIDEO_ROTATE), its own frame buffer is just memory from malloc():
+	 * hand over the one of the device, which the OS can keep using
+	 */
+	if (priv->copy_rot) {
+		col = priv->copy_xsize;
+		row = priv->copy_ysize;
+		fb_size = priv->copy_line_length * row;
+		fb = priv->copy_fb;
+	}
 
 	switch (bpix) {
 	case VIDEO_BPP16:
@@ -527,7 +541,7 @@ efi_status_t efi_gop_register(void)
 	gopobj->mode.info = &gopobj->info;
 	gopobj->mode.info_size = sizeof(gopobj->info);
 
-	gopobj->mode.fb_base = (uintptr_t)priv->fb;
+	gopobj->mode.fb_base = (uintptr_t)fb;
 	gopobj->mode.fb_size = fb_size;
 
 	gopobj->info.version = 0;
@@ -552,7 +566,7 @@ efi_status_t efi_gop_register(void)
 	}
 	gopobj->info.pixels_per_scanline = col;
 	gopobj->bpix = bpix;
-	gopobj->fb = priv->fb;
+	gopobj->fb = fb;
 	gopobj->vdev = vdev;
 
 	return EFI_SUCCESS;

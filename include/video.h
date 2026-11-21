@@ -85,6 +85,12 @@ enum video_format {
  * @fb_size:	Frame buffer size
  * @copy_fb:	Copy of the frame buffer to keep up to date; see struct
  *		video_uc_plat
+ * @copy_rot:	Rotation applied while updating @copy_fb (CONFIG_VIDEO_ROTATE):
+ *		@rot as the driver set it, then 0 for everything else
+ * @copy_xsize:	Pixel columns of @copy_fb when @copy_rot is set
+ * @copy_ysize:	Pixel rows of @copy_fb when @copy_rot is set
+ * @copy_line_length:	Length of each line of @copy_fb in bytes, when
+ *		@copy_rot is set
  * @damage:	A bounding box of framebuffer regions updated since last sync
  * @damage.xstart:	X start position in pixels from the left
  * @damage.ystart:	Y start position in pixels from the top
@@ -119,6 +125,10 @@ struct video_priv {
 	void *fb;
 	int fb_size;
 	void *copy_fb;
+	ushort copy_rot;
+	ushort copy_xsize;
+	ushort copy_ysize;
+	int copy_line_length;
 	struct {
 		int xstart;
 		int ystart;
