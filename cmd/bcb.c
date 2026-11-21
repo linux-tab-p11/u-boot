@@ -113,8 +113,18 @@ err_read_fail:
 	return CMD_RET_FAILURE;
 }
 
+/*
+ * The BCB takes 2 KiB, less than a block of devices with 4 KiB sectors (UFS):
+ * go through a buffer as large as the blocks it spans
+ */
+static void *bcb_alloc_blocks(u64 cnt)
+{
+	return memalign(ARCH_DMA_MINALIGN, cnt * partition->blksz);
+}
+
 static int __bcb_load(void)
 {
+	void *buf;
 	u64 cnt;
 	int ret;
 
@@ -122,10 +132,18 @@ static int __bcb_load(void)
 	if (cnt > partition->size)
 		goto err_too_small;
 
-	if (blk_dread(block, partition->start, cnt, &bcb) != cnt) {
+	buf = bcb_alloc_blocks(cnt);
+	if (!buf) {
+		ret = -ENOMEM;
+		goto err_read_fail;
+	}
+	if (blk_dread(block, partition->start, cnt, buf) != cnt) {
+		free(buf);
 		ret = -EIO;
 		goto err_read_fail;
 	}
+	memcpy(&bcb, buf, sizeof(bcb));
+	free(buf);
 
 	debug("%s: Loaded from %d %d:%s\n", __func__, block->uclass_id,
 	      block->devnum, partition->name);
@@ -296,15 +314,28 @@ static int do_bcb_dump(struct cmd_tbl *cmdtp, int flag, int argc,
 
 static int __bcb_store(void)
 {
+	void *buf;
 	u64 cnt;
 	int ret;
 
 	cnt = DIV_ROUND_UP(sizeof(struct bootloader_message), partition->blksz);
 
-	if (blk_dwrite(block, partition->start, cnt, &bcb) != cnt) {
+	/* Keep what follows the BCB in its last block */
+	buf = bcb_alloc_blocks(cnt);
+	if (!buf) {
+		ret = -ENOMEM;
+		goto err;
+	}
+	if (blk_dread(block, partition->start, cnt, buf) != cnt) {
+		free(buf);
 		ret = -EIO;
 		goto err;
 	}
+	memcpy(buf, &bcb, sizeof(bcb));
+	ret = blk_dwrite(block, partition->start, cnt, buf) != cnt ? -EIO : 0;
+	free(buf);
+	if (ret)
+		goto err;
 
 	return CMD_RET_SUCCESS;
 err:
