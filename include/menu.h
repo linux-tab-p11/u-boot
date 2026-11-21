@@ -122,4 +122,13 @@ enum bootmenu_key bootmenu_loop(struct bootmenu_data *menu,
  */
 enum bootmenu_key bootmenu_conv_key(int ichar);
 
+/**
+ * bootmenu_conv_shortcut_key() - Convert a shortcut key into a menu entry
+ *
+ * @menu: Menu being processed
+ * @ichar: Keypress: 1 to 9 then a to z for the entries, 0 for the last one
+ * Returns: index of the entry, or -1 for the last one (Exit)
+ */
+int bootmenu_conv_shortcut_key(struct bootmenu_data *menu, int ichar);
+
 #endif /* __MENU_H__ */

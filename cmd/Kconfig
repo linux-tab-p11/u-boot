@@ -531,6 +531,17 @@ config CMD_BOOTMENU
 	help
 	  Add an ANSI terminal boot menu command.
 
+config CMD_BOOTMENU_EXPO
+	bool "Draw the boot menu on the display"
+	depends on CMD_BOOTMENU && EXPO && VIDEO
+	help
+	  Show the boot menu on the display with expo, in a large font if
+	  CONSOLE_TRUETYPE is enabled, instead of drawing it on the
+	  terminal. The entries, keys and autoboot delay stay the same.
+	  The environment variables bootmenu_title and bootmenu_help
+	  replace the title and the line about the keys, and
+	  bootmenu_text=1 brings back the text menu.
+
 config CMD_ADTIMG
 	bool "adtimg"
 	help
