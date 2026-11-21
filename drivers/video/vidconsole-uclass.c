@@ -800,7 +800,8 @@ int vidconsole_clear_and_reset(struct udevice *dev)
 	ret = video_clear(dev_get_parent(dev));
 	if (ret)
 		return ret;
-	vidconsole_position_cursor(dev, 0, 0);
+	/* Also back to no left margin, which expo may have moved */
+	vidconsole_set_cursor_pos(dev, 0, 0);
 
 	return 0;
 }
@@ -814,7 +815,19 @@ void vidconsole_position_cursor(struct udevice *dev, unsigned col, unsigned row)
 
 	x = min_t(short, col * priv->x_charsize, vid_priv->xsize - 1);
 	y = min_t(short, row * priv->y_charsize, vid_priv->ysize - 1);
-	vidconsole_set_cursor_pos(dev, x, y);
+
+	/*
+	 * Unlike vidconsole_set_cursor_pos(), keep the left margin: a carriage
+	 * return after an ANSI cursor move goes back to the first column, not
+	 * to where the cursor was moved
+	 */
+	priv->xcur_frac = min_t(int, priv->xstart_frac + VID_TO_POS(x),
+				VID_TO_POS(vid_priv->xsize - 1));
+	priv->ycur = y;
+
+	/* make sure not to kern against the previous character */
+	priv->last_ch = 0;
+	vidconsole_entry_start(dev);
 }
 
 void vidconsole_set_quiet(struct udevice *dev, bool quiet)
