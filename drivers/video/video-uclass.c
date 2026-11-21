@@ -429,10 +429,44 @@ void video_damage(struct udevice *vid, int x, int y, int width, int height)
 }
 #endif
 
+/*
+ * The region of the hardware frame buffer that a rectangle of the frame
+ * buffer lands on, once rotated
+ */
+static void video_rotate_rect(struct video_priv *priv, int *xs, int *ys,
+			      int *xe, int *ye)
+{
+	int x0 = *xs, y0 = *ys, x1 = *xe, y1 = *ye;
+
+	switch (priv->copy_rot) {
+	case 1:		/* 90 degrees clockwise */
+		*xs = priv->copy_xsize - y1;
+		*xe = priv->copy_xsize - y0;
+		*ys = x0;
+		*ye = x1;
+		break;
+	case 2:
+		*xs = priv->copy_xsize - x1;
+		*xe = priv->copy_xsize - x0;
+		*ys = priv->copy_ysize - y1;
+		*ye = priv->copy_ysize - y0;
+		break;
+	case 3:
+		*xs = y0;
+		*xe = y1;
+		*ys = priv->copy_ysize - x1;
+		*ye = priv->copy_ysize - x0;
+		break;
+	}
+}
+
 static void video_flush_dcache(struct udevice *vid, bool use_copy)
 {
 	struct video_priv *priv = dev_get_uclass_priv(vid);
 	ulong fb = use_copy ? (ulong)priv->copy_fb : (ulong)priv->fb;
+	int line_length = priv->line_length;
+	int xstart = priv->damage.xstart, ystart = priv->damage.ystart;
+	int xend = priv->damage.xend, yend = priv->damage.yend;
 	uint cacheline_size = 32;
 
 #ifdef CONFIG_SYS_CACHELINE_SIZE
@@ -452,13 +486,19 @@ static void video_flush_dcache(struct udevice *vid, bool use_copy)
 		return;
 	}
 
-	if (priv->damage.xend && priv->damage.yend) {
-		int lstart = priv->damage.xstart * VNBYTES(priv->bpix);
-		int lend = priv->damage.xend * VNBYTES(priv->bpix);
+	if (use_copy && priv->copy_rot) {
+		line_length = priv->copy_line_length;
+		if (xend && yend)
+			video_rotate_rect(priv, &xstart, &ystart, &xend, &yend);
+	}
+
+	if (xend && yend) {
+		int lstart = xstart * VNBYTES(priv->bpix);
+		int lend = xend * VNBYTES(priv->bpix);
 		int y;
 
-		for (y = priv->damage.ystart; y < priv->damage.yend; y++) {
-			ulong start = fb + (y * priv->line_length) + lstart;
+		for (y = ystart; y < yend; y++) {
+			ulong start = fb + (y * line_length) + lstart;
 			ulong end = start + lend - lstart;
 
 			start = ALIGN_DOWN(start, cacheline_size);
@@ -469,11 +509,89 @@ static void video_flush_dcache(struct udevice *vid, bool use_copy)
 	}
 }
 
+/* Copy one rectangle of the hardware frame buffer from ours, rotated */
+static void video_copy_rotated_rect(struct video_priv *priv, int xs, int ys,
+				    int xe, int ye)
+{
+	int pbytes = VNBYTES(priv->bpix);
+	int hx, hy, step;
+
+	for (hy = ys; hy < ye; hy++) {
+		void *dst = priv->copy_fb + hy * priv->copy_line_length +
+			    xs * pbytes;
+		const void *src;
+		int lx, ly;
+
+		/* Logical position of the hardware pixel (xs, hy) */
+		switch (priv->copy_rot) {
+		case 1:
+			lx = hy;
+			ly = priv->copy_xsize - 1 - xs;
+			step = -priv->line_length;
+			break;
+		case 2:
+			lx = priv->copy_xsize - 1 - xs;
+			ly = priv->copy_ysize - 1 - hy;
+			step = -pbytes;
+			break;
+		default:
+			lx = priv->copy_ysize - 1 - hy;
+			ly = xs;
+			step = priv->line_length;
+			break;
+		}
+		src = priv->fb + ly * priv->line_length + lx * pbytes;
+
+		if (pbytes == 4) {
+			u32 *d = dst;
+
+			for (hx = xs; hx < xe; hx++, src += step)
+				*d++ = *(const u32 *)src;
+		} else if (pbytes == 2) {
+			u16 *d = dst;
+
+			for (hx = xs; hx < xe; hx++, src += step)
+				*d++ = *(const u16 *)src;
+		} else {
+			u8 *d = dst;
+
+			for (hx = xs; hx < xe; hx++, src += step)
+				*d++ = *(const u8 *)src;
+		}
+	}
+}
+
+/*
+ * Copy the damaged region to the hardware frame buffer, rotated. A line of
+ * one frame buffer is a column of the other: go through small tiles, so that
+ * the lines of both stay in the cache while a tile is copied
+ */
+#define VIDEO_ROTATE_TILE	32
+
+static void video_flush_copy_rotated(struct video_priv *priv)
+{
+	int xs = priv->damage.xstart, ys = priv->damage.ystart;
+	int xe = priv->damage.xend, ye = priv->damage.yend;
+	int tx, ty;
+
+	video_rotate_rect(priv, &xs, &ys, &xe, &ye);
+
+	for (ty = ys; ty < ye; ty += VIDEO_ROTATE_TILE)
+		for (tx = xs; tx < xe; tx += VIDEO_ROTATE_TILE)
+			video_copy_rotated_rect(priv, tx, ty,
+						min(tx + VIDEO_ROTATE_TILE, xe),
+						min(ty + VIDEO_ROTATE_TILE, ye));
+}
+
 static void video_flush_copy(struct udevice *vid)
 {
 	struct video_priv *priv = dev_get_uclass_priv(vid);
 
 	if (!priv->copy_fb)
+		return;
+
+	/* video_sync() rotates the copy only when it is due */
+	if (IS_ENABLED(CONFIG_VIDEO_ROTATE) && priv->copy_rot)
 		return;
 
 	if (priv->damage.xend && priv->damage.yend) {
@@ -510,7 +628,16 @@ int video_sync(struct udevice *vid, bool force)
 	    get_timer(priv->last_sync) < CONFIG_VIDEO_SYNC_MS)
 		return 0;
 
-	video_flush_dcache(vid, false);
+	/*
+	 * Nothing scans out our frame buffer when it is rotated, but the
+	 * rotation is costly: do it as often as the flush, not on each
+	 * character
+	 */
+	if (!priv->copy_rot)
+		video_flush_dcache(vid, false);
+	else if (IS_ENABLED(CONFIG_VIDEO_ROTATE) && priv->damage.xend &&
+		 priv->damage.yend)
+		video_flush_copy_rotated(priv);
 
 	if (IS_ENABLED(CONFIG_VIDEO_COPY))
 		video_flush_dcache(vid, true);
@@ -622,6 +749,48 @@ void video_set_white_on_black(struct udevice *dev, bool white_on_black)
 	}
 }
 
+/*
+ * Draw everything upright in a frame buffer of our own, which is rotated as
+ * it is copied to the one of the device. The consoles, images and menus then
+ * need not know about the rotation
+ */
+static int video_setup_rotation(struct udevice *dev)
+{
+	struct video_uc_plat *plat = dev_get_uclass_plat(dev);
+	struct video_priv *priv = dev_get_uclass_priv(dev);
+	int line_length, size;
+	void *fb;
+
+	if (plat->copy_base) {
+		log_warning("%s: cannot rotate a frame buffer copy\n", dev->name);
+		return 0;
+	}
+
+	priv->copy_rot = priv->rot;
+	priv->copy_xsize = priv->xsize;
+	priv->copy_ysize = priv->ysize;
+	priv->copy_line_length = priv->line_length;
+	if (priv->rot & 1) {
+		priv->xsize = priv->copy_ysize;
+		priv->ysize = priv->copy_xsize;
+	}
+	line_length = priv->xsize * VNBYTES(priv->bpix);
+	size = line_length * priv->ysize;
+
+	fb = memalign(ARCH_DMA_MINALIGN, size);
+	if (!fb)
+		return log_msg_ret("rot", -ENOMEM);
+
+	priv->copy_fb = map_sysmem(plat->base, plat->size);
+	plat->copy_base = plat->base;
+	plat->base = map_to_sysmem(fb);
+	plat->size = size;
+	priv->line_length = line_length;
+	priv->rot = 0;
+
+	return 0;
+}
+
 /* Set up the display ready for use */
 static int video_post_probe(struct udevice *dev)
 {
@@ -634,9 +803,14 @@ static int video_post_probe(struct udevice *dev)
 	int ret;
 
 	/* Set up the line and display size */
-	priv->fb = map_sysmem(plat->base, plat->size);
 	if (!priv->line_length)
 		priv->line_length = priv->xsize * VNBYTES(priv->bpix);
+	if (IS_ENABLED(CONFIG_VIDEO_ROTATE) && priv->rot) {
+		ret = video_setup_rotation(dev);
+		if (ret)
+			return ret;
+	}
+	priv->fb = map_sysmem(plat->base, plat->size);
 
 	priv->fb_size = priv->line_length * priv->ysize;
 
@@ -661,7 +835,7 @@ static int video_post_probe(struct udevice *dev)
 		ho->format = priv->format;
 	}
 
-	if (IS_ENABLED(CONFIG_VIDEO_COPY) && plat->copy_base)
+	if (IS_ENABLED(CONFIG_VIDEO_COPY) && plat->copy_base && !priv->copy_fb)
 		priv->copy_fb = map_sysmem(plat->copy_base, plat->size);
 
 	priv->white_on_black = CONFIG_IS_ENABLED(SYS_WHITE_ON_BLACK);
