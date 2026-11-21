@@ -46,6 +46,18 @@ config APPLE_SPI_KEYB
 	  laptops based on Apple SoCs. These keyboards use an
 	  Apple-specific HID-over-SPI protocol.
 
+config I2C_HID_KEYBOARD
+	bool "Enable HID over I2C keyboard support"
+	depends on DM_KEYBOARD && DM_I2C
+	help
+	  This adds a driver for keyboards that speak the HID over I2C
+	  protocol ("hid-over-i2c" in the device tree), as the keyboard
+	  covers of some tablets. Keys of the keyboard usage page are
+	  supported, and the volume and back keys of the consumer page
+	  move around menus. The interrupt line is read as a GPIO when
+	  its controller is also a GPIO controller, otherwise the device
+	  is polled.
+
 config BUTTON_KEYBOARD
 	bool "Buttons as keyboard"
 	depends on DM_KEYBOARD && DM_GPIO
