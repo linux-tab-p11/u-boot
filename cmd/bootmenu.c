@@ -4,14 +4,20 @@
  */
 
 #include <charset.h>
+#include <ctype.h>
 #include <cli.h>
 #include <command.h>
 #include <ansi.h>
 #include <efi_config.h>
 #include <efi_variable.h>
+#include <dm.h>
 #include <env.h>
+#include <expo.h>
 #include <log.h>
 #include <menu.h>
+#include <time.h>
+#include <video.h>
+#include <video_console.h>
 #include <watchdog.h>
 #include <malloc.h>
 #include <linux/delay.h>
@@ -519,6 +525,291 @@ static void handle_uefi_bootnext(void)
 		run_command("bootefi bootmgr", 0);
 }
 
+#if CONFIG_IS_ENABLED(CMD_BOOTMENU_EXPO)
+/**
+ * struct bootmenu_expo - the boot menu drawn by expo on a display
+ *
+ * @exp: Expo holding the scene
+ * @scn: The only scene
+ * @menu_id: ID of the menu object
+ * @countdown_id: ID of the text with the time left before autoboot
+ * @item_ids: ID of the menu item of each entry
+ * @countdown: Text of @countdown_id, updated in place
+ */
+struct bootmenu_expo {
+	struct expo *exp;
+	struct scene *scn;
+	uint menu_id;
+	uint countdown_id;
+	uint *item_ids;
+	char countdown[80];
+};
+
+/* Sizes are relative to the height of the display, as for a 1080p one */
+#define BM_SCALE(ysize, px)	((ysize) * (px) / 1080)
+
+static int bootmenu_expo_new(struct bootmenu_data *menu,
+			     struct bootmenu_expo *bm)
+{
+	struct bootmenu_entry *iter;
+	struct udevice *dev;
+	struct scene *scn;
+	struct expo *exp;
+	int xsize, ysize, ret, id;
+	const char *help;
+	void *logo;
+
+	ret = uclass_first_device_err(UCLASS_VIDEO, &dev);
+	if (ret)
+		return ret;
+	xsize = video_get_xsize(dev);
+	ysize = video_get_ysize(dev);
+
+	ret = expo_new("bootmenu", NULL, &exp);
+	if (ret)
+		return log_msg_ret("exp", ret);
+	bm->exp = exp;
+	ret = expo_set_display(exp, dev);
+	if (ret)
+		return log_msg_ret("dis", ret);
+
+	ret = scene_new(exp, "main", 0, &scn);
+	if (ret < 0)
+		return log_msg_ret("scn", ret);
+	bm->scn = scn;
+
+	exp->theme.font_size = BM_SCALE(ysize, 40);
+	exp->theme.menu_inset = BM_SCALE(ysize, 12);
+	exp->theme.menuitem_gap_y = BM_SCALE(ysize, 24);
+	exp->show_highlight = true;
+
+	id = scene_txt_str(scn, "title", 0, 0,
+			   env_get("bootmenu_title") ?: "U-Boot Boot Menu",
+			   NULL);
+	ret = id < 0 ? id : 0;
+	ret |= scene_txt_set_font(scn, id, NULL, BM_SCALE(ysize, 64));
+	ret |= scene_obj_set_bbox(scn, id, 0, BM_SCALE(ysize, 80),
+				  SCENEOB_DISPLAY_MAX, BM_SCALE(ysize, 160));
+	ret |= scene_obj_set_halign(scn, id, SCENEOA_CENTRE);
+
+	logo = video_get_u_boot_logo();
+	if (logo) {
+		id = scene_img(scn, "logo", 0, logo, NULL);
+		ret |= id < 0 ? id : 0;
+		ret |= scene_obj_set_pos(scn, id, xsize - BM_SCALE(ysize, 260),
+					 BM_SCALE(ysize, 60));
+	}
+
+	id = scene_menu(scn, "menu", 0, NULL);
+	ret |= id < 0 ? id : 0;
+	bm->menu_id = id;
+	ret |= scene_obj_set_pos(scn, id, xsize / 4, BM_SCALE(ysize, 240));
+
+	bm->item_ids = calloc(menu->count, sizeof(*bm->item_ids));
+	if (!bm->item_ids)
+		return log_msg_ret("ids", -ENOMEM);
+	for (iter = menu->first; iter && !ret; iter = iter->next) {
+		uint label;
+
+		label = scene_txt_str(scn, "label", 0, 0, iter->title, NULL);
+		id = scene_menuitem(scn, bm->menu_id, "item", 0, 0, label, 0,
+				    0, 0, NULL);
+		ret |= id < 0 ? id : 0;
+		bm->item_ids[iter->num] = id;
+	}
+
+	help = env_get("bootmenu_help") ?:
+		"Press UP/DOWN to move, ENTER to select, ESC to quit";
+	id = scene_txt_str(scn, "help", 0, 0, help, NULL);
+	ret |= id < 0 ? id : 0;
+	ret |= scene_txt_set_font(scn, id, NULL, BM_SCALE(ysize, 32));
+	ret |= scene_obj_set_bbox(scn, id, 0, ysize - BM_SCALE(ysize, 200),
+				  SCENEOB_DISPLAY_MAX,
+				  ysize - BM_SCALE(ysize, 150));
+	ret |= scene_obj_set_halign(scn, id, SCENEOA_CENTRE);
+
+	id = scene_txt_str(scn, "countdown", 0, 0, bm->countdown, NULL);
+	ret |= id < 0 ? id : 0;
+	bm->countdown_id = id;
+	ret |= scene_txt_set_font(scn, id, NULL, BM_SCALE(ysize, 32));
+	ret |= scene_obj_set_bbox(scn, id, 0, ysize - BM_SCALE(ysize, 130),
+				  SCENEOB_DISPLAY_MAX,
+				  ysize - BM_SCALE(ysize, 80));
+	ret |= scene_obj_set_halign(scn, id, SCENEOA_CENTRE);
+	if (ret)
+		return log_msg_ret("obj", -EINVAL);
+
+	ret = expo_set_scene_id(exp, scn->id);
+	if (ret)
+		return log_msg_ret("sid", ret);
+	ret = expo_calc_dims(exp);
+	if (ret)
+		return log_msg_ret("dim", ret);
+	scene_set_highlight_id(scn, bm->menu_id);
+
+	return 0;
+}
+
+static int bootmenu_expo_update(struct bootmenu_data *menu,
+				struct bootmenu_expo *bm, int left)
+{
+	struct bootmenu_entry *iter;
+	int i, ret;
+
+	for (i = 0, iter = menu->first; i < menu->active; i++)
+		iter = iter->next;
+
+	if (left >= 0)
+		snprintf(bm->countdown, sizeof(bm->countdown),
+			 "%s starts in %d s", iter->title + 3, left);
+	scene_obj_set_hide(bm->scn, bm->countdown_id, left < 0);
+
+	ret = scene_menu_select_item(bm->scn, bm->menu_id,
+				     bm->item_ids[menu->active]);
+	if (ret)
+		return log_msg_ret("sel", ret);
+	/* The countdown changes size */
+	ret = expo_calc_dims(bm->exp);
+	if (ret)
+		return log_msg_ret("dim", ret);
+	ret = scene_arrange(bm->scn);
+	if (ret)
+		return log_msg_ret("arr", ret);
+
+	return expo_render(bm->exp);
+}
+
+/**
+ * bootmenu_expo_choose() - let the user pick an entry on a display
+ *
+ * Draws the menu with expo and waits for the keys, as bootmenu_choice_entry()
+ * does for the text menu, counting down to the default entry until a key is
+ * pressed
+ *
+ * @menu: Boot menu
+ * Return: entry chosen (the last one to quit), or NULL if the menu cannot be
+ * drawn
+ */
+static struct bootmenu_entry *bootmenu_expo_choose(struct bootmenu_data *menu)
+{
+	struct bootmenu_expo bm = { };
+	struct cli_ch_state s_cch, *cch = &s_cch;
+	struct bootmenu_entry *iter;
+	struct udevice *cons;
+	ulong start = get_timer(0);
+	int left = menu->delay, shown = -2;
+	bool redraw = true, idle = false;
+	int i, ret;
+
+	ret = bootmenu_expo_new(menu, &bm);
+	if (ret) {
+		log_err("Cannot draw the boot menu (err=%dE)\n", ret);
+		if (bm.exp)
+			expo_destroy(bm.exp);
+		free(bm.item_ids);
+		return NULL;
+	}
+	cons = bm.exp->cons;
+
+	cli_ch_init(cch);
+	for (;;) {
+		enum bootmenu_key key = BKEY_NONE;
+		int c;
+
+		if (left >= 0) {
+			left = menu->delay - get_timer(start) / 1000;
+			if (left <= 0) {
+				key = BKEY_SELECT;
+				left = 0;
+			}
+		}
+		if (redraw || left != shown) {
+			ret = bootmenu_expo_update(menu, &bm, left);
+			if (ret)
+				log_debug("bootmenu: render (err=%dE)\n", ret);
+			redraw = false;
+			shown = left;
+		}
+
+		if (key == BKEY_NONE) {
+			c = cli_ch_process(cch, 0);
+			if (!c && tstc()) {
+				c = cli_ch_process(cch, getchar());
+				idle = false;
+			} else if (!c) {
+				schedule();
+				mdelay(10);
+				/*
+				 * An escape with nothing after it for a while
+				 * is the escape key, not the start of an arrow
+				 */
+				c = cli_ch_process(cch, idle ? -ETIMEDOUT : 0);
+				idle = true;
+			}
+			if (!c)
+				continue;
+
+			/* Any key stops the countdown */
+			if (left >= 0) {
+				left = -1;
+				redraw = true;
+			}
+			key = bootmenu_conv_key(c);
+			if (key == BKEY_NONE && isalnum(c)) {
+				i = bootmenu_conv_shortcut_key(menu, c);
+				if (i < -1 || i >= menu->count - 1)
+					continue;
+				menu->active = i < 0 ? menu->count - 1 : i;
+				key = BKEY_SELECT;
+			}
+		}
+
+		if (key == BKEY_UP && menu->active > 0) {
+			menu->active--;
+			redraw = true;
+		} else if (key == BKEY_DOWN && menu->active < menu->count - 1) {
+			menu->active++;
+			redraw = true;
+		} else if (key == BKEY_QUIT) {
+			menu->active = menu->count - 1;
+			break;
+		} else if (key == BKEY_SELECT) {
+			break;
+		}
+	}
+
+	expo_destroy(bm.exp);
+	free(bm.item_ids);
+	/* Back to the default font of the console */
+	vidconsole_select_font(cons, NULL, 0);
+
+	for (i = 0, iter = menu->first; i < menu->active; i++)
+		iter = iter->next;
+
+	return iter;
+}
+
+static bool bootmenu_use_expo(void)
+{
+	struct udevice *dev;
+
+	if (env_get_yesno("bootmenu_text") == 1)
+		return false;
+
+	return !uclass_first_device_err(UCLASS_VIDEO, &dev);
+}
+#else
+static struct bootmenu_entry *bootmenu_expo_choose(struct bootmenu_data *menu)
+{
+	return NULL;
+}
+
+static bool bootmenu_use_expo(void)
+{
+	return false;
+}
+#endif
+
 /**
  * bootmenu_show - display boot menu
  *
@@ -562,6 +853,22 @@ static enum bootmenu_ret bootmenu_show(int uefi, int delay)
 	if (!bootmenu)
 		return BOOTMENU_RET_FAIL;
 
+	if (bootmenu_use_expo()) {
+		menu = NULL;
+		iter = bootmenu_expo_choose(bootmenu);
+		if (iter) {
+			init = 1;
+			title = strdup(iter->title);
+			command = strdup(iter->command);
+			if (iter->num == iter->menu->count - 1) {
+				ret = BOOTMENU_RET_QUIT;
+				goto cleanup;
+			}
+			goto chosen;
+		}
+		/* No display after all: fall back to the text menu */
+	}
+
 	menu = menu_create(NULL, bootmenu->delay, 1, menu_display_statusline,
 			   bootmenu_print_entry, bootmenu_choice_entry,
 			   bootmenu_need_reprint, bootmenu);
@@ -598,6 +905,7 @@ static enum bootmenu_ret bootmenu_show(int uefi, int delay)
 		goto cleanup;
 	}
 
+chosen:
 	/*
 	 * If the selected entry is UEFI BOOT####, set the BootNext variable.
 	 * Then uefi bootmgr is invoked by the preset command in iter->command.
@@ -620,7 +928,8 @@ static enum bootmenu_ret bootmenu_show(int uefi, int delay)
 	}
 
 cleanup:
-	menu_destroy(menu);
+	if (menu)
+		menu_destroy(menu);
 	bootmenu_destroy(bootmenu);
 
 	if (init) {
