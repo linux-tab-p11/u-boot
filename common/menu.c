@@ -437,7 +437,7 @@ int menu_destroy(struct menu *m)
 	return 1;
 }
 
-static int bootmenu_conv_shortcut_key(struct bootmenu_data *menu, int ichar)
+int bootmenu_conv_shortcut_key(struct bootmenu_data *menu, int ichar)
 {
 	int shortcut_key;
 
