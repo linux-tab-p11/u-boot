@@ -548,6 +548,26 @@ struct bootmenu_expo {
 /* Sizes are relative to the height of the display, as for a 1080p one */
 #define BM_SCALE(ysize, px)	((ysize) * (px) / 1080)
 
+/*
+ * The countdown is measured and centred once, when the scene is set up:
+ * menus grow if their size is worked out again. Keep it as wide as at the
+ * start, with the seconds padded to as many digits as the delay has
+ */
+static void bootmenu_expo_countdown(struct bootmenu_data *menu,
+				    struct bootmenu_expo *bm, int left)
+{
+	struct bootmenu_entry *iter;
+	int i, digits;
+
+	for (i = 0, iter = menu->first; i < menu->active; i++)
+		iter = iter->next;
+	for (digits = 1, i = menu->delay; i >= 10; i /= 10)
+		digits++;
+
+	snprintf(bm->countdown, sizeof(bm->countdown), "%s starts in %*d s",
+		 iter->title + 3, digits, left);
+}
+
 static int bootmenu_expo_new(struct bootmenu_data *menu,
 			     struct bootmenu_expo *bm)
 {
@@ -628,6 +648,8 @@ static int bootmenu_expo_new(struct bootmenu_data *menu,
 				  ysize - BM_SCALE(ysize, 150));
 	ret |= scene_obj_set_halign(scn, id, SCENEOA_CENTRE);
 
+	if (menu->delay >= 0)
+		bootmenu_expo_countdown(menu, bm, menu->delay);
 	id = scene_txt_str(scn, "countdown", 0, 0, bm->countdown, NULL);
 	ret |= id < 0 ? id : 0;
 	bm->countdown_id = id;
@@ -653,25 +675,17 @@ static int bootmenu_expo_new(struct bootmenu_data *menu,
 static int bootmenu_expo_update(struct bootmenu_data *menu,
 				struct bootmenu_expo *bm, int left)
 {
-	struct bootmenu_entry *iter;
-	int i, ret;
+	int ret;
 
-	for (i = 0, iter = menu->first; i < menu->active; i++)
-		iter = iter->next;
-
+	/* Only shown until a key is pressed, so the entry does not change */
 	if (left >= 0)
-		snprintf(bm->countdown, sizeof(bm->countdown),
-			 "%s starts in %d s", iter->title + 3, left);
+		bootmenu_expo_countdown(menu, bm, left);
 	scene_obj_set_hide(bm->scn, bm->countdown_id, left < 0);
 
 	ret = scene_menu_select_item(bm->scn, bm->menu_id,
 				     bm->item_ids[menu->active]);
 	if (ret)
 		return log_msg_ret("sel", ret);
-	/* The countdown changes size */
-	ret = expo_calc_dims(bm->exp);
-	if (ret)
-		return log_msg_ret("dim", ret);
 	ret = scene_arrange(bm->scn);
 	if (ret)
 		return log_msg_ret("arr", ret);
