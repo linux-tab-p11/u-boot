@@ -108,6 +108,17 @@ config VIDEO_COPY
 	  To use this, your video driver must set @copy_base in
 	  struct video_uc_plat.
 
+config VIDEO_ROTATE
+	bool "Rotate the whole display in a copy of the frame buffer"
+	select VIDEO_COPY
+	help
+	  A display that the driver reports as rotated normally gets a
+	  rotated text console, which has no TrueType fonts, and images or
+	  menus drawn sideways. With this option U-Boot draws in a frame
+	  buffer of its own, with the rows and columns swapped as needed,
+	  and rotates it while copying it to the frame buffer of the device.
+	  This costs a frame buffer worth of memory from malloc().
+
 config VIDEO_DAMAGE
 	bool "Enable damage tracking of frame buffer regions"
 	help
