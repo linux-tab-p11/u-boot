@@ -2351,10 +2351,12 @@ define filechk_timestamp.h
 	fi)
 endef
 
+# Lines ending in a backslash continue on the next one. POSIX sed, which the
+# sed of toybox (the one of the Android build) understands too: it has no \x0
 define filechk_defaultenv.h
 	( ( { grep -v '^#' | grep -v '^$$' || true ; echo '' ; } | \
+	 sed -e ':a' -e '/\\$$/{N;s/\\\n[[:space:]]*//;ba' -e '}' | \
 	 tr '\n' '\0' | \
-	 sed -e 's/\\\x0\s*//g' | \
 	 xxd -i ; ) < $<; )
 endef
 
