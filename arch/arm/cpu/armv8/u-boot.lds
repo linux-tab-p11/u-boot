@@ -153,8 +153,11 @@ SECTIONS
 
 	/*
 	 * arch/arm/lib/crt0_64.S assumes __bss_start - __bss_end % 8 == 0
+	 *
+	 * NOLOAD, not OVERLAY: ld.lld does not allocate OVERLAY sections, and
+	 * would link .bss at address 0
 	 */
-	.bss ADDR(.rela.dyn) (OVERLAY) : {
+	.bss ADDR(.rela.dyn) (NOLOAD) : {
 		__bss_start = .;
 		*(.bss*)
 		. = ALIGN(8);
