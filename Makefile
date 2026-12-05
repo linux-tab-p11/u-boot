@@ -646,7 +646,11 @@ endif
 ifneq ($(GCC_TOOLCHAIN),)
 CLANG_FLAGS	+= --gcc-toolchain=$(GCC_TOOLCHAIN)
 endif
+# LLVM_IAS=1, as in Linux: the integrated assembler, for toolchains with no
+# GNU assembler
+ifneq ($(LLVM_IAS),1)
 CLANG_FLAGS	+= -no-integrated-as
+endif
 KBUILD_CFLAGS	+= $(CLANG_FLAGS)
 KBUILD_CPPFLAGS	+= $(CLANG_FLAGS)
 KBUILD_AFLAGS	+= $(CLANG_FLAGS)
