@@ -118,6 +118,9 @@ ifeq ($(CONFIG_ARM64),y)
 # aarch64-linux-none toolchain selects 64K granules) and we end up wasting
 # a lot of space in ELFs with MMU_PGPROT enabled.
 LDFLAGS_u-boot += -z common-page-size=0x1000 -z max-page-size=0x1000
+# .bss lies over .rela.dyn, which is no longer needed once U-Boot has
+# relocated itself (u-boot.lds)
+LDFLAGS_u-boot += --no-check-sections
 endif
 
 #
